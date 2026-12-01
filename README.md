@@ -1,7 +1,6 @@
 <div align="center">
 
-
-<h1>Causality-Guided Proactive Research Agents<br>for Personalized Medication Recommendation</h1>
+<h1>Causality-Guided Proactive Research Agents for Personalized Medication Recommendation</h1>
 
 <p><strong>
   Xiaoyan Zhao<sup>1</sup>, Xiang Li<sup>2</sup>, Zipeng Zhan<sup>2</sup>, Chunyuan Zheng<sup>2</sup>,<br>
@@ -26,130 +25,120 @@ Datasets and pretrained weights are not distributed. For research use only.
 
 ## Framework
 
-![MedDR framework](framework.png)
+<p align="center">
+  <img src="framework.png" alt="Overview of MedDR" width="95%">
+</p>
 
 ## Full Pipeline
 
 Run all commands from the repository root.
 
-### Step 1. Install Dependencies
+### Step 1 — Install Dependencies
 
-Requires Python 3.9+ and local Qwen3-8B weights at `models/qwen3-8b`.
+Install the dependencies listed in `pyproject.toml` with Python 3.9 or later:
 
 ```bash
 python -m pip install -e .
 ```
 
-Set `MEDDR_RETRIEVER_MODEL` (model), `MEDDR_RETRIEVER_ENDPOINT` (complete HTTPS chat-completions endpoint), and `MEDDR_RETRIEVER_KEY` (credential). Use a service approved for patient-specific queries and keep credentials outside version control.
+Place local Qwen3-8B weights at `models/qwen3-8b`. Configure the Retriever through `MEDDR_RETRIEVER_MODEL`, `MEDDR_RETRIEVER_ENDPOINT` (complete HTTPS chat-completions URL), and `MEDDR_RETRIEVER_KEY`. Use an approved service for patient-specific queries; do not commit credentials.
 
-### Step 2. Preprocess EHR Data
+### Step 2 — Preprocess the EHR Data
 
-Place authorized MIMIC-III data and mapping resources in `data/raw/`, then run:
+Place authorized MIMIC-III tables and mapping resources in `data/raw/`, then preprocess them:
 
 ```bash
 python data/process.py --raw-dir data/raw --output-dir data/ready
 ```
 
+Processed records, vocabularies, molecular features, and the DDI matrix are saved to `data/ready/` for the following steps. MIMIC-IV requires a separate raw-table adapter.
+
 <details>
-<summary><strong>Required data and mappings</strong></summary>
+<summary><strong>Input files</strong></summary>
 
 ```text
-DIAGNOSES_ICD.csv
-PROCEDURES_ICD.csv
-PRESCRIPTIONS.csv
-D_ICD_DIAGNOSES.csv
-D_ICD_PROCEDURES.csv
-ndc2RXCUI.txt
-ndc2atc_level4.csv
-idx2SMILES.pkl
-drug-atc.csv
-drug-DDI.csv
+data/raw/
+├── DIAGNOSES_ICD.csv
+├── D_ICD_DIAGNOSES.csv
+├── PROCEDURES_ICD.csv
+├── D_ICD_PROCEDURES.csv
+├── PRESCRIPTIONS.csv
+├── ndc2RXCUI.txt
+├── ndc2atc_level4.csv
+├── idx2SMILES.pkl
+├── drug-atc.csv
+├── drug-DDI.csv
+└── medication_names.json
 ```
 
-`ndc2RXCUI.txt` is a dictionary literal; `ndc2atc_level4.csv` contains `RXCUI` and `ATC4`; `idx2SMILES.pkl` maps ATC-3 codes to SMILES strings. Load only trusted pickle files.
+`medication_names.json` is a separately supplied ATC-3 code-to-class-name dictionary for Step 4, not an output of `process.py`. It must cover the medication vocabulary with unique readable names.
 
-Outputs include patient splits, vocabularies, molecular features, and `ddi_A_final.pkl`. DDI indices must match the medication vocabulary. Vocabulary construction uses the full cohort; model fitting uses only training patients. MIMIC-IV requires a separate raw-table adapter.
+`ndc2RXCUI.txt` contains a dictionary literal; `ndc2atc_level4.csv` contains `RXCUI` and `ATC4`; `idx2SMILES.pkl` maps ATC-3 codes to SMILES strings. Load only trusted pickle files.
 
 </details>
 
-### Step 3. Generate Deep-Model Probabilities
+### Step 3 — Generate Deep-Model Probabilities
 
-Export frozen visit-level probabilities from SafeDrug, MoleRec, DEPOT, or MedAlign. SafeDrug is included; other recommenders require their own implementation. All outputs must share the processed vocabulary, patient splits, and visit order.
-
-<details>
-<summary><strong>Prediction format and SafeDrug example</strong></summary>
-
-Each patient has `patient_id` and `visits`; each visit has `visit_id` and `predicted` pairs of `[medication_id, probability]` covering the complete vocabulary. Patient and visit IDs are positional; medication IDs index `voc_final.pkl`. Save outputs as `outputs/base_model/{train,test}_predictions.json`.
-
-Train SafeDrug, then export probabilities from the selected checkpoint:
+MedDR takes frozen probabilities from a medication recommender, such as SafeDrug, MoleRec, DEPOT, or MedAlign. This repository includes SafeDrug; other models use their respective implementations. The following commands use SafeDrug as an example:
 
 ```bash
 python -m Deep_Model.main_SafeDrug \
   --mode train \
   --data-dir data/ready \
   --checkpoint outputs/safedrug/best.pt
-```
 
-```bash
 for split in train test; do
   python -m Deep_Model.main_SafeDrug \
     --mode predict \
     --data-dir data/ready \
     --checkpoint outputs/safedrug/best.pt \
     --split "$split" \
-    --output "outputs/base_model/${split}_predictions.json"
+    --output "data/LLM-data/SafeDrug_${split}_predictions.json"
 done
 ```
 
-</details>
+The probability files are saved as `data/LLM-data/SafeDrug_train_predictions.json` and `SafeDrug_test_predictions.json`.
 
-### Step 4. Prepare MedDR Inputs
+Each patient has `patient_id` and `visits`; each visit has `visit_id` and `predicted` pairs of `[medication_id, probability]` for the full vocabulary. Patient/visit indices and medication IDs must match the processed records and vocabulary.
 
-Provide `data/ready/medication_names.json`, mapping every ATC-3 vocabulary code to a unique readable class name, then build visit inputs:
+### Step 4 — Prepare Personalized Visit Context
+
+Combine the probabilities with prior history and similar visits from other training patients. For another base model, replace the prediction filenames below:
 
 ```bash
 for split in train test; do
   python LLM/prepare_inputs.py \
     --data-dir data/ready \
-    --predictions "outputs/base_model/${split}_predictions.json" \
-    --medication-names data/ready/medication_names.json \
+    --predictions "data/LLM-data/SafeDrug_${split}_predictions.json" \
+    --medication-names data/raw/medication_names.json \
     --split "$split" \
     --output "data/LLM-data/${split}.jsonl"
 done
 ```
 
-Inputs include prior history and similar visits from other training patients. Only training files contain target labels. DDI constraints are loaded from `data/ready/ddi_A_final.pkl`. Full-cohort evaluation must also include baseline-only visits, using the base recommender's threshold of `0.5`.
+This generates `data/LLM-data/train.jsonl` and `test.jsonl`; only the training file contains target labels. DDI constraints are read from `data/ready/ddi_A_final.pkl` when MedDR loads these inputs.
 
-<details>
-<summary><strong>Validate inputs</strong></summary>
+### Step 5 — Train and Run MedDR
 
-```bash
-python -m meddr.validate_data \
-  --data data/LLM-data/train.jsonl \
-  --mode training
-
-python -m meddr.validate_data \
-  --data data/LLM-data/test.jsonl \
-  --mode inference
-```
-
-</details>
-
-### Step 5. Run Online Research and GRPO Training
-
-Train the Questioner online:
+Run the Planner-Questioner-Retriever-Reporter workflow and optimize the Questioner with online GRPO:
 
 ```bash
-bash LLM/train_online.sh --max-updates 100 --output-dir outputs/meddr
+bash LLM/train_online.sh \
+  --train-data data/LLM-data/train.jsonl \
+  --max-updates 100 \
+  --output-dir outputs/meddr
 ```
 
-Run inference with the saved adapter:
+The trained adapter is saved to `outputs/meddr/adapter-final`. Use it for inference on the prepared test visits:
 
 ```bash
 python -m meddr.infer \
+  --input-data data/LLM-data/test.jsonl \
   --adapter-path outputs/meddr/adapter-final \
   --output-file outputs/meddr/predictions.jsonl
 ```
+
+Recommendations are saved to `outputs/meddr/predictions.jsonl`. For full-cohort evaluation, retain the base model's decisions at threshold `0.5` for visits without boundary medications.
 
 ## Citation
 
